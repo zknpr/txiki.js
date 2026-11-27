@@ -82,6 +82,21 @@ const REVIEWED_PRAGMAS = [
     'writable_schema',
 ];
 
+// A Debug build compiles SQLite with SQLITE_DEBUG (deps/sqlite3/CMakeLists.txt),
+// which adds these. They switch tracing on and report lock and schema state;
+// none takes a path.
+const DEBUG_PRAGMAS = [
+    'lock_status',
+    'parser_trace',
+    'sql_trace',
+    'stats',
+    'vdbe_addoptrace',
+    'vdbe_debug',
+    'vdbe_eqp',
+    'vdbe_listing',
+    'vdbe_trace',
+];
+
 // SQLite compiles these only on one platform: data_store_directory under
 // _WIN32, lock_proxy_file where SQLITE_ENABLE_LOCKING_STYLE defaults to 1,
 // which is Apple's.
@@ -180,8 +195,13 @@ function scriptsOf(name, value) {
 function pragmaListIsReviewed() {
     const db = new Database();
     const listed = db.prepare('PRAGMA pragma_list').all().map(row => row.name);
+    const debug = db.prepare('PRAGMA compile_options').all().some(row => row.compile_options === 'DEBUG');
     const { platform } = navigator.userAgentData;
-    const expected = [ ...REVIEWED_PRAGMAS, ...(PLATFORM_PRAGMAS[platform] ?? []) ].sort();
+    const expected = [
+        ...REVIEWED_PRAGMAS,
+        ...(PLATFORM_PRAGMAS[platform] ?? []),
+        ...(debug ? DEBUG_PRAGMAS : []),
+    ].sort();
 
     db.close();
 
@@ -190,7 +210,7 @@ function pragmaListIsReviewed() {
 
     assert.ok(
         added.length === 0 && removed.length === 0,
-        `pragma_list on ${platform} differs from the reviewed list: ` +
+        `pragma_list on ${platform}${debug ? ' (debug)' : ''} differs from the reviewed list: ` +
             `added ${JSON.stringify(added)}, removed ${JSON.stringify(removed)}`,
     );
 }
