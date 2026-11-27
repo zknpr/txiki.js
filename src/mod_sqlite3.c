@@ -100,6 +100,23 @@ static int tjs_sqlite3_progress_callback(void *opaque) {
     return cancelled || (deadline != 0 && uv_hrtime() >= deadline);
 }
 
+/* The pragmas that make the engine touch a path the SQL chose (see the
+   authorizer below). A NULL name, which SQLite does not pass, counts as one. */
+static bool tjs_sqlite3_path_pragma(const char *name) {
+    static const char *const names[] = { "data_store_directory", "lock_proxy_file", "temp_store_directory" };
+
+    if (!name) {
+        return true;
+    }
+    for (size_t i = 0; i < countof(names); i++) {
+        if (sqlite3_stricmp(name, names[i]) == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 /* Path authority: ATTACH opens any file the process can reach, so every
    connection refuses it except for two filenames. "" is the private temporary
    database plain VACUUM attaches internally. The other is the destination of
@@ -110,6 +127,25 @@ static int tjs_sqlite3_progress_callback(void *opaque) {
    with the dequoted target, so SQL-level VACUUM INTO is refused too. A
    filename that is not a string literal arrives as NULL. DETACH has no use
    once ATTACH is closed.
+
+   Pragmas that make the engine touch a path the SQL chose are refused on every
+   connection, in the read form as well as the assignment: none has a use
+   here. temp_store_directory and data_store_directory act while the statement
+   compiles, EXPLAIN included: given a directory, SQLite checks it with the VFS
+   access call before anything runs. On Windows a UNC name (\\host\share)
+   makes that call open an SMB connection to the host, which can hand it the
+   user's NTLM credentials, so SQL alone would reach the network.
+   lock_proxy_file, which macOS builds compile, switches the connection to
+   proxy locking: compiling it creates a conch file beside the database, and
+   the next lock creates the named file and any missing directories and takes
+   the database's locks there, where no other process looks for them. SQLite's
+   pragma compiler asks this callback before the SQLITE_FCNTL_PRAGMA file
+   control, before looking the name up and before the pragma acts, so a
+   refusal here leaves the filesystem untouched. arg1 is the pragma's name as
+   sqlite3NameFromToken leaves it: without the schema prefix, dequoted, in the
+   case it was written. sqlite3_stricmp folds case the way SQLite's own lookup
+   of the name does. Because the check precedes that lookup, each name is
+   refused on every platform, including the ones that do not compile it.
 
    This runs inside sqlite3_prepare and, for VACUUM, inside sqlite3_step, with
    SQLite's connection mutex held. Taking the handle mutex here follows the
@@ -126,6 +162,9 @@ static int tjs_sqlite3_authorizer(void *opaque,
 
     if (action == SQLITE_DETACH) {
         return SQLITE_DENY;
+    }
+    if (action == SQLITE_PRAGMA) {
+        return tjs_sqlite3_path_pragma(arg1) ? SQLITE_DENY : SQLITE_OK;
     }
     if (action != SQLITE_ATTACH) {
         return SQLITE_OK;
