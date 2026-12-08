@@ -2,8 +2,9 @@ cmake_minimum_required(VERSION 3.10)
 
 project(sqlite3 LANGUAGES C)
 
+# tjs-sqlite3.c is sqlite3.c with one helper that reads its private structures.
 add_library(sqlite3 STATIC
-    sqlite3.c
+    tjs-sqlite3.c
 )
 set_target_properties(sqlite3 PROPERTIES
     C_STANDARD 99

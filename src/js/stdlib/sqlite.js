@@ -189,6 +189,29 @@ class Database {
         });
     }
 
+    /**
+     * Which file this connection's main database is open on, read from
+     * SQLite's own descriptor (handle on Windows), not from its name: `{ dev,
+     * ino }` as BigInts. Unix: the descriptor's `st_dev` (signed, as a macOS
+     * `dev_t` is) and `st_ino`. Windows: the volume serial and the 128-bit
+     * file id (FileIdInfo), or on FAT32 and exFAT the 32-bit volume serial and
+     * the 64-bit file index. A program that checked a file by name before the
+     * open compares this with what it found, to know the open reached that
+     * file and not one put at the name since. Throws for a database with no
+     * file, such as `:memory:`.
+     */
+    mainFileIdentity() {
+        return this.#runSync(() => {
+            if (!this.#handle) {
+                throw new Error('Invalid DB');
+            }
+
+            const { dev, inoHigh, inoLow } = sqlite3.main_file_identity(this.#handle);
+
+            return { dev, ino: (inoHigh << 64n) | inoLow };
+        });
+    }
+
     transaction(fn) {
         if (typeof fn !== 'function') {
             throw new TypeError('Expected first argument to be a function');

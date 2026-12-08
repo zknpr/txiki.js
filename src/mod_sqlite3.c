@@ -2104,6 +2104,91 @@ static JSValue tjs_sqlite3_pin_folder(JSContext *ctx, JSValue this_val, int argc
 #endif
 }
 
+#ifndef _WIN32
+#include <errno.h>
+
+/* deps/sqlite3/tjs-sqlite3.c, compiled with the amalgamation. */
+int tjs_sqlite3_main_file_descriptor(sqlite3 *db);
+#endif
+
+/* main_file_identity(db): which file the connection's main database is open
+   on, read from SQLite's own descriptor (handle on Windows) rather than from
+   its name: { dev, inoHigh, inoLow }, the device or volume serial as a signed
+   64-bit BigInt and the file number in two unsigned 64-bit halves. Unix: the
+   descriptor's fstat (st_dev, st_ino). Windows: FileIdInfo's 64-bit volume
+   serial and 128-bit file id, or, on a volume without file ids (FAT32, exFAT,
+   which answer ERROR_INVALID_PARAMETER), the 32-bit volume serial and the
+   64-bit file index. Throws for a database with no file (":memory:", a
+   temporary one) and for a file that is not a regular file. */
+static JSValue tjs_sqlite3_main_file_identity(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSSqlite3Handle *h = tjs_sqlite3_get(ctx, argv[0]);
+    if (!h) {
+        return JS_EXCEPTION;
+    }
+    int64_t dev;
+    uint64_t ino_high = 0;
+    uint64_t ino_low;
+#ifdef _WIN32
+    HANDLE fh = NULL;
+    /* Answered by the Windows VFS only; any other main file is no file here. */
+    if (sqlite3_file_control(h->handle, "main", SQLITE_FCNTL_WIN32_GET_HANDLE, &fh) != SQLITE_OK || fh == NULL ||
+        fh == INVALID_HANDLE_VALUE) {
+        return JS_ThrowPlainError(ctx, "The main database is not open on a file");
+    }
+    FILE_ID_INFO id_info;
+    if (GetFileInformationByHandleEx(fh, FileIdInfo, &id_info, sizeof(id_info))) {
+        dev = (int64_t) id_info.VolumeSerialNumber;
+        /* The 128-bit id read as its 16 bytes little-endian, as the app's shell reads it. */
+        memcpy(&ino_low, id_info.FileId.Identifier, 8);
+        memcpy(&ino_high, id_info.FileId.Identifier + 8, 8);
+    } else {
+        DWORD err = GetLastError();
+        if (err != ERROR_INVALID_PARAMETER) {
+            return JS_ThrowPlainError(ctx,
+                                      "The main database's file id could not be read (error %lu)",
+                                      (unsigned long) err);
+        }
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!GetFileInformationByHandle(fh, &info)) {
+            return JS_ThrowPlainError(ctx,
+                                      "The main database's file index could not be read (error %lu)",
+                                      (unsigned long) GetLastError());
+        }
+        dev = (int64_t) info.dwVolumeSerialNumber;
+        ino_low = ((uint64_t) info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    }
+    if (ino_high == 0 && ino_low == 0) {
+        return JS_ThrowPlainError(ctx, "The main database's volume gives it no file identity");
+    }
+#else
+    int fd = tjs_sqlite3_main_file_descriptor(h->handle);
+    if (fd < 0) {
+        return JS_ThrowPlainError(ctx, "The main database is not open on a file");
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        return tjs_throw_errno(ctx, -errno);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return JS_ThrowPlainError(ctx, "The main database is not open on a regular file");
+    }
+    /* Signed, as the app's shell spells it: a macOS dev_t is a signed 32-bit value. */
+    dev = (int64_t) st.st_dev;
+    ino_low = (uint64_t) st.st_ino;
+#endif
+    JSValue obj = JS_NewObject(ctx);
+    if (JS_IsException(obj)) {
+        return obj;
+    }
+    if (JS_DefinePropertyValueStr(ctx, obj, "dev", JS_NewBigInt64(ctx, dev), JS_PROP_C_W_E) < 0 ||
+        JS_DefinePropertyValueStr(ctx, obj, "inoHigh", JS_NewBigUint64(ctx, ino_high), JS_PROP_C_W_E) < 0 ||
+        JS_DefinePropertyValueStr(ctx, obj, "inoLow", JS_NewBigUint64(ctx, ino_low), JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    return obj;
+}
+
 static const JSCFunctionListEntry tjs_sqlite3_funcs[] = {
     TJS_CFUNC_DEF("open", 2, tjs_sqlite3_open),
     TJS_CFUNC_DEF("load_extension", 3, tjs_sqlite3_load_extension),
@@ -2124,6 +2209,7 @@ static const JSCFunctionListEntry tjs_sqlite3_funcs[] = {
     TJS_CFUNC_DEF("stmt_all", 2, tjs_sqlite3_stmt_all),
     TJS_CFUNC_DEF("stmt_run", 2, tjs_sqlite3_stmt_run),
     TJS_CFUNC_DEF("pin_folder", 2, tjs_sqlite3_pin_folder),
+    TJS_CFUNC_DEF("main_file_identity", 1, tjs_sqlite3_main_file_identity),
     TJS_CONST(SQLITE_OPEN_CREATE),
     TJS_CONST(SQLITE_OPEN_READONLY),
     TJS_CONST(SQLITE_OPEN_READWRITE),

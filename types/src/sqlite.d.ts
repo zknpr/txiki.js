@@ -172,6 +172,16 @@ declare module 'tjs:sqlite'{
         readonly inTransaction: boolean;
 
         /**
+         * Which file the main database is open on, read from SQLite's own
+         * descriptor (handle on Windows), not from its name. Unix: the
+         * descriptor's `st_dev` (signed) and `st_ino`. Windows: the volume
+         * serial and the 128-bit file id, or on FAT32 and exFAT the 32-bit
+         * volume serial and the 64-bit file index. Throws for a database with
+         * no file, such as `:memory:`.
+         */
+        mainFileIdentity(): { dev: bigint; ino: bigint };
+
+        /**
          * Closes the database. No further operations can be performed afterwards.
          * Idempotent.
          *
