@@ -248,4 +248,24 @@ declare module 'tjs:sqlite'{
         close(): Promise<void>;
     }
     export interface AsyncDatabase extends AsyncDisposable {}
+
+    /**
+     * Pins a folder: every database this process then opens at a name
+     * directly inside `path`, and the `-journal`, `-wal` and `-shm` SQLite
+     * keeps beside it, are reached through a duplicate of `fd`. Renaming the
+     * folder, or putting a link at its path, after this call sends none of
+     * them anywhere else, and the database keeps the name it was opened by.
+     * Pin before opening the database. One folder per process: pinning the
+     * same folder again does nothing, another throws.
+     *
+     * Not available on Windows, where it throws.
+     *
+     * @param path Absolute path of the folder; must not contain NUL characters.
+     * @param fd An open descriptor on that folder. It is duplicated, so the
+     * caller may close it afterwards.
+     * @returns `true` once the folder is pinned; `false`, with nothing
+     * changed, on a volume whose locks name the database by its path (on
+     * macOS: AFP and SMB volumes, and volumes without POSIX locks).
+     */
+    export function pinFolder(path: string, fd: number): boolean;
 }

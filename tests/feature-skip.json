@@ -8,6 +8,7 @@
     "test-sqlite-interrupt.js",
     "test-sqlite-primary-async.js",
     "test-sqlite-path-pragmas.js",
+    "test-sqlite-pin-folder.js",
     "test-dispose-database.js",
     "test-dispose-statement.js",
     "test-native-error-class.js",

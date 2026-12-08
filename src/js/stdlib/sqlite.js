@@ -510,4 +510,29 @@ class AsyncDatabase {
 }
 
 
-export { AsyncDatabase, Database };
+/**
+ * Pins the folder `path` names to `fd`, an open descriptor on that folder.
+ * From then on every database this process opens at a name directly inside
+ * `path`, and the -journal, -wal and -shm SQLite keeps beside it, are reached
+ * through a duplicate of `fd`: renaming the folder, or putting a link at its
+ * path, after this call sends none of them anywhere else, and the database
+ * keeps the name it was opened by. Pin before opening the database. One
+ * folder per process: pinning the same folder again does nothing, another
+ * throws. Returns true once the folder is pinned, and false, with nothing
+ * changed, on a volume whose locks name the database by its path (on macOS:
+ * AFP and SMB volumes, and volumes without POSIX locks). Not available on
+ * Windows.
+ */
+function pinFolder(path, fd) {
+    if (typeof path !== 'string' || !path.startsWith('/') || path.includes('\0')) {
+        throw new TypeError('A pinned folder must be an absolute path without NUL characters');
+    }
+
+    if (!Number.isInteger(fd) || fd < 0) {
+        throw new TypeError('A pinned folder needs the descriptor of that folder');
+    }
+
+    return sqlite3.pin_folder(path, fd);
+}
+
+export { AsyncDatabase, Database, pinFolder };

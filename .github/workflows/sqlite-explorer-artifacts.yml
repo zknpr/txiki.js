@@ -97,6 +97,7 @@ jobs:
           ./build/tjs run tests/test-sqlite-primary-async.js
           ./build/tjs run tests/test-sqlite-attach-authority.js
           ./build/tjs run tests/test-sqlite-path-pragmas.js
+          ./build/tjs run tests/test-sqlite-pin-folder.js
           ./build/tjs run tests/test-sqlite-text-nul.js
           ./build/tjs run tests/test-sqlite-row-conversion.js
           ./build/tjs run tests/test-sqlite-statement-reuse.js

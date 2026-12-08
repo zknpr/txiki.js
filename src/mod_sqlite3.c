@@ -1794,6 +1794,316 @@ static JSValue tjs_sqlite3_stmt_run(JSContext *ctx, JSValue this_val, int argc, 
     return JS_UNDEFINED;
 }
 
+
+#ifndef _WIN32
+/*
+ * A database opened inside a pinned folder (sqlite3.pin_folder). SQLite keeps
+ * a database's path as given and names its -journal, -wal and -shm after it,
+ * opening, looking up and removing each by that name whenever it needs one,
+ * long after the database itself was opened. Once a folder is pinned, each of
+ * those calls on a name directly inside the folder's path goes through a
+ * descriptor held on the folder instead (openat, fstatat, faccessat, unlinkat),
+ * through the system calls the unix VFS lets a program replace, and the VFS
+ * that opens databases keeps such a name as given rather than resolve the
+ * links on it. A folder on the path that is renamed, or has a link put at its
+ * name, after the pin then sends none of the database's files anywhere else.
+ * Names anywhere else (temporary files, a VACUUM INTO target in another folder
+ * or in a folder below this one) go to the system calls, and to the VFS that
+ * was the default, as before.
+ *
+ * One folder per process, pinned once and never changed: the overrides read
+ * it with no lock, from any thread, after the pin and its publication.
+ */
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#endif
+
+static char *tjs_pinned_folder; /* "" for the root folder */
+static size_t tjs_pinned_folder_len;
+static int tjs_pinned_fd = -1;
+static sqlite3_vfs tjs_pinned_vfs;
+static sqlite3_vfs *tjs_pinned_unix;    /* the default VFS before the pin */
+static sqlite3_vfs *tjs_pinned_locking; /* opens the names inside the folder */
+static sqlite3_syscall_ptr tjs_real_open;
+static sqlite3_syscall_ptr tjs_real_access;
+static sqlite3_syscall_ptr tjs_real_stat;
+static sqlite3_syscall_ptr tjs_real_lstat;
+static sqlite3_syscall_ptr tjs_real_unlink;
+static sqlite3_syscall_ptr tjs_real_open_directory;
+
+/* The entry name of path when path names something directly inside the pinned
+   folder, else NULL. */
+static const char *tjs_pinned_child(const char *path) {
+    if (tjs_pinned_fd < 0 || !path || strncmp(path, tjs_pinned_folder, tjs_pinned_folder_len) != 0 ||
+        path[tjs_pinned_folder_len] != '/') {
+        return NULL;
+    }
+    const char *name = path + tjs_pinned_folder_len + 1;
+    if (name[0] == '\0' || strchr(name, '/') != NULL || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return NULL;
+    }
+    return name;
+}
+
+static int tjs_pinned_open(const char *path, int flags, int mode) {
+    const char *name = tjs_pinned_child(path);
+    if (name) {
+        return openat(tjs_pinned_fd, name, flags, mode);
+    }
+    return ((int (*)(const char *, int, int)) tjs_real_open)(path, flags, mode);
+}
+
+static int tjs_pinned_access(const char *path, int mode) {
+    const char *name = tjs_pinned_child(path);
+    if (name) {
+        return faccessat(tjs_pinned_fd, name, mode, 0);
+    }
+    return ((int (*)(const char *, int)) tjs_real_access)(path, mode);
+}
+
+static int tjs_pinned_stat(const char *path, struct stat *st) {
+    const char *name = tjs_pinned_child(path);
+    if (name) {
+        return fstatat(tjs_pinned_fd, name, st, 0);
+    }
+    return ((int (*)(const char *, struct stat *)) tjs_real_stat)(path, st);
+}
+
+static int tjs_pinned_lstat(const char *path, struct stat *st) {
+    const char *name = tjs_pinned_child(path);
+    if (name) {
+        return fstatat(tjs_pinned_fd, name, st, AT_SYMLINK_NOFOLLOW);
+    }
+    return ((int (*)(const char *, struct stat *)) tjs_real_lstat)(path, st);
+}
+
+static int tjs_pinned_unlink(const char *path) {
+    const char *name = tjs_pinned_child(path);
+    if (name) {
+        return unlinkat(tjs_pinned_fd, name, 0);
+    }
+    return ((int (*)(const char *)) tjs_real_unlink)(path);
+}
+
+/* SQLite opens the folder of a file it just made or removed to flush it. */
+static int tjs_pinned_open_directory(const char *path, int *fd) {
+    if (tjs_pinned_child(path)) {
+        *fd = openat(tjs_pinned_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        return *fd >= 0 ? SQLITE_OK : SQLITE_CANTOPEN;
+    }
+    return ((int (*)(const char *, int *)) tjs_real_open_directory)(path, fd);
+}
+
+/* A name inside the pinned folder is kept as given: resolving the links on it
+   would look the folder up by its path again. */
+static int tjs_pinned_full_pathname(sqlite3_vfs *vfs, const char *name, int n_out, char *out) {
+    if (tjs_pinned_child(name)) {
+        size_t len = strlen(name);
+        if (len + 1 > (size_t) n_out) {
+            return SQLITE_CANTOPEN;
+        }
+        memcpy(out, name, len + 1);
+        return SQLITE_OK;
+    }
+    return tjs_pinned_unix->xFullPathname(tjs_pinned_unix, name, n_out, out);
+}
+
+/* A name inside the pinned folder is opened by the VFS picked for the folder's
+   volume (tjs_pinned_locking_name). Every other name, a temporary file's NULL
+   included, is opened by the VFS that was the default before the pin, which
+   picks the locking of that file's own volume as it always did. */
+static int tjs_pinned_vfs_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *file, int flags, int *out_flags) {
+    sqlite3_vfs *base = tjs_pinned_child(name) ? tjs_pinned_locking : tjs_pinned_unix;
+    return base->xOpen(base, name, file, flags, out_flags);
+}
+
+/* The unix VFS whose locking the folder's volume takes, or NULL where the pin
+   cannot hold that locking to the folder.
+
+   Elsewhere than on Apple there is one answer: "unix" takes POSIX locks on the
+   database's descriptor. On Apple the default VFS picks the locking at each
+   open from a statfs of the database's path, which looks the folder up by its
+   path again. Here it is picked once, from the folder's descriptor, by the
+   same rules (autolockIoFinderImpl in os_unix.c): no locks on a read-only
+   volume or WebDAV, POSIX locks on HFS+ and UFS, and on any other volume
+   POSIX locks when F_GETLK answers (the NFS variant on NFS). SQLite asks
+   F_GETLK of the database's descriptor; the folder's answers the same on
+   APFS, HFS+, exFAT, FAT32 and UDF. Those three kinds of locking go through
+   the database's descriptor. The other two do not: AFP and SMB volumes are
+   locked by a call that names the database by its path, and a volume where
+   F_GETLK fails is locked by a folder made beside the database, by path. A
+   database there is left to the default VFS, unpinned. */
+static const char *tjs_pinned_locking_name(int fd) {
+#if defined(__APPLE__)
+    struct statfs fs;
+    if (fstatfs(fd, &fs) != 0) {
+        return NULL;
+    }
+    if (fs.f_flags & MNT_RDONLY) {
+        return "unix-none";
+    }
+    if (strcmp(fs.f_fstypename, "hfs") == 0 || strcmp(fs.f_fstypename, "ufs") == 0) {
+        return "unix-posix";
+    }
+    if (strcmp(fs.f_fstypename, "afpfs") == 0 || strcmp(fs.f_fstypename, "smbfs") == 0) {
+        return NULL;
+    }
+    if (strcmp(fs.f_fstypename, "webdav") == 0) {
+        return "unix-none";
+    }
+    struct flock lock = { .l_start = 0, .l_len = 1, .l_whence = SEEK_SET, .l_type = F_RDLCK };
+    if (fcntl(fd, F_GETLK, &lock) == -1) {
+        return NULL;
+    }
+    return strcmp(fs.f_fstypename, "nfs") == 0 ? "unix-nfs" : "unix-posix";
+#else
+    (void) fd;
+    return "unix";
+#endif
+}
+
+/* Pins the folder. Returns NULL with *pinned set to whether the folder is now
+   pinned (false: its volume's locking cannot be held to the folder, and
+   nothing has changed), or a static message for a refusal. */
+static const char *tjs_sqlite3_pin(const char *path, int fd, bool *pinned) {
+    *pinned = false;
+    size_t len = strlen(path);
+    if (len == 0 || path[0] != '/') {
+        return "the folder must be named by an absolute path";
+    }
+    while (len > 1 && path[len - 1] == '/') {
+        len--;
+    }
+    if (len == 1) {
+        len = 0; /* the root folder: its children are "/" + name */
+    }
+    if (tjs_pinned_folder) {
+        if (len == tjs_pinned_folder_len && strncmp(path, tjs_pinned_folder, len) == 0) {
+            *pinned = true;
+            return NULL;
+        }
+        return "another folder is pinned in this process";
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return "the descriptor does not hold a folder";
+    }
+    if (sqlite3_initialize() != SQLITE_OK) {
+        return "SQLite could not be initialized";
+    }
+    sqlite3_vfs *unix_vfs = sqlite3_vfs_find("unix");
+    if (!unix_vfs || unix_vfs != sqlite3_vfs_find(NULL) || unix_vfs->iVersion < 3 || !unix_vfs->xSetSystemCall) {
+        return "SQLite's default VFS is not a unix VFS whose system calls can be replaced";
+    }
+    const char *locking_name = tjs_pinned_locking_name(fd);
+    if (!locking_name) {
+        return NULL;
+    }
+    sqlite3_vfs *locking = sqlite3_vfs_find(locking_name);
+    if (!locking) {
+        return "SQLite lacks the unix VFS this folder's volume needs";
+    }
+    char *folder = malloc(len + 1);
+    if (!folder) {
+        return "out of memory";
+    }
+    memcpy(folder, path, len);
+    folder[len] = '\0';
+    int held = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (held < 0) {
+        free(folder);
+        return "the folder's descriptor could not be duplicated";
+    }
+    tjs_real_open = unix_vfs->xGetSystemCall(unix_vfs, "open");
+    tjs_real_access = unix_vfs->xGetSystemCall(unix_vfs, "access");
+    tjs_real_stat = unix_vfs->xGetSystemCall(unix_vfs, "stat");
+    tjs_real_lstat = unix_vfs->xGetSystemCall(unix_vfs, "lstat");
+    tjs_real_unlink = unix_vfs->xGetSystemCall(unix_vfs, "unlink");
+    tjs_real_open_directory = unix_vfs->xGetSystemCall(unix_vfs, "openDirectory");
+    if (!tjs_real_open || !tjs_real_access || !tjs_real_stat || !tjs_real_lstat || !tjs_real_unlink ||
+        !tjs_real_open_directory) {
+        close(held);
+        free(folder);
+        return "SQLite's unix VFS lacks a system call this needs";
+    }
+    /* Published before the overrides go in; until then nothing reads it. */
+    tjs_pinned_folder = folder;
+    tjs_pinned_folder_len = len;
+    tjs_pinned_fd = held;
+    tjs_pinned_unix = unix_vfs;
+    tjs_pinned_locking = locking;
+    int r = unix_vfs->xSetSystemCall(unix_vfs, "open", (sqlite3_syscall_ptr) tjs_pinned_open);
+    if (r == SQLITE_OK) {
+        r = unix_vfs->xSetSystemCall(unix_vfs, "access", (sqlite3_syscall_ptr) tjs_pinned_access);
+    }
+    if (r == SQLITE_OK) {
+        r = unix_vfs->xSetSystemCall(unix_vfs, "stat", (sqlite3_syscall_ptr) tjs_pinned_stat);
+    }
+    if (r == SQLITE_OK) {
+        r = unix_vfs->xSetSystemCall(unix_vfs, "lstat", (sqlite3_syscall_ptr) tjs_pinned_lstat);
+    }
+    if (r == SQLITE_OK) {
+        r = unix_vfs->xSetSystemCall(unix_vfs, "unlink", (sqlite3_syscall_ptr) tjs_pinned_unlink);
+    }
+    if (r == SQLITE_OK) {
+        r = unix_vfs->xSetSystemCall(unix_vfs, "openDirectory", (sqlite3_syscall_ptr) tjs_pinned_open_directory);
+    }
+    if (r == SQLITE_OK) {
+        tjs_pinned_vfs = *unix_vfs;
+        tjs_pinned_vfs.pNext = NULL;
+        tjs_pinned_vfs.zName = "tjs-pinned";
+        tjs_pinned_vfs.xOpen = tjs_pinned_vfs_open;
+        tjs_pinned_vfs.xFullPathname = tjs_pinned_full_pathname;
+        r = sqlite3_vfs_register(&tjs_pinned_vfs, 1);
+    }
+    if (r != SQLITE_OK) {
+        /* Back to the system calls as they were, the folder unpinned. */
+        unix_vfs->xSetSystemCall(unix_vfs, 0, 0);
+        tjs_pinned_fd = -1;
+        tjs_pinned_folder = NULL;
+        tjs_pinned_folder_len = 0;
+        close(held);
+        free(folder);
+        return "SQLite refused the folder's VFS";
+    }
+    *pinned = true;
+    return NULL;
+}
+#endif
+
+/* pin_folder(path, fd): every database this process opens at a name directly
+   inside the folder path names reaches it, and its journals, through a
+   duplicate of fd (a descriptor on that folder), wherever the folder is moved
+   to and whatever is put at its path after this call. Once per process: the
+   same folder again is accepted, another refused. Returns whether the folder
+   is pinned: false, with nothing changed, on a volume whose locking names the
+   database by its path (tjs_pinned_locking_name). Unix only. */
+static JSValue tjs_sqlite3_pin_folder(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+#ifdef _WIN32
+    return JS_ThrowPlainError(ctx, "Pinning a folder is not available on this system");
+#else
+    const char *path = JS_ToCString(ctx, argv[0]);
+    if (!path) {
+        return JS_EXCEPTION;
+    }
+    int fd;
+    if (JS_ToInt32(ctx, &fd, argv[1])) {
+        JS_FreeCString(ctx, path);
+        return JS_EXCEPTION;
+    }
+    bool pinned = false;
+    const char *refused = fd < 0 ? "the folder's descriptor is not one" : tjs_sqlite3_pin(path, fd, &pinned);
+    JS_FreeCString(ctx, path);
+    if (refused) {
+        return JS_ThrowPlainError(ctx, "%s", refused);
+    }
+    return JS_NewBool(ctx, pinned);
+#endif
+}
+
 static const JSCFunctionListEntry tjs_sqlite3_funcs[] = {
     TJS_CFUNC_DEF("open", 2, tjs_sqlite3_open),
     TJS_CFUNC_DEF("load_extension", 3, tjs_sqlite3_load_extension),
@@ -1813,6 +2123,7 @@ static const JSCFunctionListEntry tjs_sqlite3_funcs[] = {
     TJS_CFUNC_DEF("stmt_expand", 1, tjs_sqlite3_stmt_expand),
     TJS_CFUNC_DEF("stmt_all", 2, tjs_sqlite3_stmt_all),
     TJS_CFUNC_DEF("stmt_run", 2, tjs_sqlite3_stmt_run),
+    TJS_CFUNC_DEF("pin_folder", 2, tjs_sqlite3_pin_folder),
     TJS_CONST(SQLITE_OPEN_CREATE),
     TJS_CONST(SQLITE_OPEN_READONLY),
     TJS_CONST(SQLITE_OPEN_READWRITE),
