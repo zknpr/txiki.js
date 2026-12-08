@@ -137,6 +137,12 @@ async function onlyVacuumIntoWritesACopy(dir) {
     assertDenied(() => db.exec(`VACUUM INTO ${quote(deniedCopy)}`), 'SQL-level VACUUM INTO is refused');
     assert.ok(!(await exists(deniedCopy)), 'a refused VACUUM INTO creates no file');
 
+    // SQLite 3.55 copies the temporary database for VACUUM temp INTO, which
+    // earlier releases ignored. It attaches the destination the same way.
+    db.exec('CREATE TEMP TABLE scratch(v); INSERT INTO scratch VALUES (1);');
+    assertDenied(() => db.exec(`VACUUM temp INTO ${quote(deniedCopy)}`), 'SQL-level VACUUM temp INTO is refused');
+    assert.ok(!(await exists(deniedCopy)), 'a refused VACUUM temp INTO creates no file');
+
     // Control arm: the same destination through vacuumInto succeeds.
     db.vacuumInto(deniedCopy);
     assert.ok(await exists(deniedCopy), 'vacuumInto writes its destination');
@@ -164,6 +170,7 @@ async function asyncConnectionsAreCovered(dir) {
 
     await assertDeniedAsync(db.run(`ATTACH ${quote(outsidePath)} AS x`, []), 'thread-pool ATTACH is refused');
     await assertDeniedAsync(db.run('VACUUM main INTO ?', [ deniedCopy ]), 'bound VACUUM INTO is refused');
+    await assertDeniedAsync(db.run('VACUUM temp INTO ?', [ deniedCopy ]), 'bound VACUUM temp INTO is refused');
     assert.ok(!(await exists(deniedCopy)), 'a refused async VACUUM INTO creates no file');
 
     // Operations queued around the snapshot never see its destination

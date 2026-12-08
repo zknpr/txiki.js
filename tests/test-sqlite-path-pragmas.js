@@ -9,7 +9,7 @@ const SQLITE_AUTH = 23;
 // authorizer refuses each of them, in every spelling, before SQLite acts.
 const PATH_PRAGMAS = [ 'temp_store_directory', 'data_store_directory', 'lock_proxy_file' ];
 
-// PRAGMA pragma_list on SQLite 3.54.1 with this repository's build flags, each
+// PRAGMA pragma_list on SQLite 3.55.0 with this repository's build flags, each
 // entry reviewed for what it touches. Only the three PATH_PRAGMAS take a path
 // or a filename; every other entry takes nothing, a number, a keyword or the
 // name of a schema object. A SQLite update that adds or removes a pragma fails
