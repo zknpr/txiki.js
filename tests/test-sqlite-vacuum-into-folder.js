@@ -131,6 +131,34 @@ await tjs.symlink(path.join(other, 'kept'), path.join(dest, 'to-file'));
 assert.throws(() => db.vacuumIntoFolder(dest, destId, 'to-file'), Error, 'a link to a file at the name');
 assert.eq(await readText(path.join(other, 'kept')), 'KEEP', 'the file it points to is untouched');
 
+// A link at the name of the export's journal (to nothing, or to a file) is never
+// followed: nothing is made or written where it points. (Measured: the link is
+// gone afterwards and the export succeeds.)
+for (const [target, made] of [ [ path.join(other, 'journal-elsewhere'), false ], [ path.join(other, 'journal-kept'), true ] ]) {
+    if (made) {
+        await writeText(target, 'KEEP');
+    }
+
+    const journaled = unguessable();
+
+    await tjs.symlink(target, path.join(dest, `${journaled}-journal`));
+    try {
+        db.vacuumIntoFolder(dest, destId, journaled);
+    } catch {
+        // The export may fail or succeed here; this arm is about where it wrote.
+    }
+
+    if (made) {
+        assert.eq(await readText(target), 'KEEP', 'the file the journal link points to is untouched');
+        await tjs.remove(target);
+    } else {
+        assert.ok(!(await exists(target)), 'nothing is made where the journal link points');
+    }
+
+    await tjs.remove(path.join(dest, `${journaled}-journal`)).catch(() => {});
+    await tjs.remove(path.join(dest, journaled)).catch(() => {});
+}
+
 // Anything already at the name is refused: the file is made by this export only.
 await writeText(path.join(dest, 'present'), '');
 assert.throws(() => db.vacuumIntoFolder(dest, destId, 'present'), Error, 'an empty file at the name');
