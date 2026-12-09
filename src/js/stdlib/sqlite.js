@@ -608,6 +608,37 @@ function pinFolder(path, fd) {
     return sqlite3.pin_folder(path, fd);
 }
 
+/**
+ * Holds the folder `path` names through `identityName`, the name the system
+ * gives that folder by its identity (`/.vol/<dev>/<ino>` on macOS). From then
+ * on every database this process opens at a name directly inside `path`, and
+ * the -journal, -wal and -shm SQLite keeps beside it, are opened, looked up and
+ * removed through `identityName`: renaming the folder, or putting a link at its
+ * path, after this call sends none of them anywhere else. SQLite keeps the
+ * names as given, the database's and the journal names it derives from it, so
+ * the database's name is the one it was opened by. SQLite's flush of the folder
+ * after it makes or removes a journal opens the folder by `path`, as for a
+ * database opened by path. Look the folder up by `identityName` and check it is
+ * the folder `path` names before holding it: this call does not look it up, and
+ * opens in a folder the name does not lead to fail. Each database's open picks
+ * its locking from its own name under `identityName`, as SQLite does for a
+ * database opened at that name: none on a read-only volume, POSIX locks
+ * otherwise. Pin before opening the database. One folder per process: the same
+ * folder and name again does nothing, another throws. Returns true once the
+ * folder is held. macOS only.
+ */
+function pinFolderByIdentity(path, identityName) {
+    if (typeof path !== 'string' || !path.startsWith('/') || path.includes('\0')) {
+        throw new TypeError('A pinned folder must be an absolute path without NUL characters');
+    }
+
+    if (typeof identityName !== 'string' || identityName.includes('\0')) {
+        throw new TypeError('A pinned folder needs the name the system gives it by its identity');
+    }
+
+    return sqlite3.pin_folder_by_identity(path, identityName);
+}
+
 const absoluteFolder = path => typeof path === 'string' && path.startsWith('/') && !path.includes('\0');
 
 /**
@@ -645,4 +676,4 @@ function unmapFolderFlush(folder) {
     return sqlite3.unmap_folder_flush(folder);
 }
 
-export { AsyncDatabase, Database, mapFolderFlush, pinFolder, unmapFolderFlush };
+export { AsyncDatabase, Database, mapFolderFlush, pinFolder, pinFolderByIdentity, unmapFolderFlush };

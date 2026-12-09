@@ -9,6 +9,7 @@
     "test-sqlite-primary-async.js",
     "test-sqlite-path-pragmas.js",
     "test-sqlite-pin-folder.js",
+    "test-sqlite-pin-folder-identity.js",
     "test-sqlite-main-file-identity.js",
     "test-sqlite-folder-flush.js",
     "test-sqlite-vacuum-into-folder.js",

@@ -302,6 +302,30 @@ declare module 'tjs:sqlite'{
     export function pinFolder(path: string, fd: number): boolean;
 
     /**
+     * Holds the folder `path` names through `identityName`, the name the system
+     * gives that folder by its identity (`/.vol/<dev>/<ino>` on macOS). From then
+     * on every database this process opens at a name directly inside `path`,
+     * and the -journal, -wal and -shm SQLite keeps beside it, are opened, looked
+     * up and removed through `identityName`, wherever the folder is moved to
+     * and whatever is put at its path after this call. SQLite keeps the names as
+     * given, so the database's name is the one it was opened by. SQLite's flush
+     * of the folder after it makes or removes a journal opens the folder by
+     * `path`. Look the folder up by `identityName` and check it is the folder
+     * `path` names before holding it: this call does not look it up, and opens
+     * in a folder the name does not lead to fail. Each database's open picks its
+     * locking from its own name under `identityName`: none on a read-only
+     * volume, POSIX locks otherwise. Pin before opening the database. One folder
+     * per process: the same folder and name again does nothing, another throws.
+     *
+     * macOS only; elsewhere it throws.
+     *
+     * @param path Absolute path of the folder; must not contain NUL characters.
+     * @param identityName The folder's identity name, `/.vol/<dev>/<ino>`.
+     * @returns `true` once the folder is held.
+     */
+    export function pinFolderByIdentity(path: string, identityName: string): boolean;
+
+    /**
      * SQLite flushes the folder of a journal it has just made (and of one it
      * deletes under synchronous=EXTRA) by opening the folder by name. After this
      * call, that flush, for a journal named inside `folder`, opens `flushedAs`

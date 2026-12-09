@@ -101,6 +101,7 @@ jobs:
           ./build/tjs run tests/test-sqlite-main-file-identity.js
           cmake --build build --target sqlite-test
           ./build/tjs run tests/test-sqlite-folder-flush.js
+          ./build/tjs run tests/test-sqlite-pin-folder-identity.js
           ./build/tjs run tests/test-sqlite-vacuum-into-folder.js
           ./build/tjs run tests/test-sqlite-text-nul.js
           ./build/tjs run tests/test-sqlite-row-conversion.js

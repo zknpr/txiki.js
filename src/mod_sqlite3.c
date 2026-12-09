@@ -1811,11 +1811,20 @@ static JSValue tjs_sqlite3_stmt_run(JSContext *ctx, JSValue this_val, int argc, 
  * or in a folder below this one) go to the system calls, and to the VFS that
  * was the default, as before.
  *
+ * On macOS a folder can be held by the name the system gives it by its
+ * identity instead (sqlite3.pin_folder_by_identity, "/.vol/<dev>/<ino>"),
+ * where opening the folder itself is what the program must not do: each of
+ * those calls on a name directly inside the folder's path goes to the same
+ * system call on the identity name plus the entry name, the names SQLite keeps
+ * stay as given, and only the flush of the folder (openDirectory) still opens
+ * the folder by its path.
+ *
  * One folder per process, pinned once and never changed: the overrides read
  * it with no lock, from any thread, after the pin and its publication.
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1826,6 +1835,12 @@ static JSValue tjs_sqlite3_stmt_run(JSContext *ctx, JSValue this_val, int argc, 
 static char *tjs_pinned_folder; /* "" for the root folder */
 static size_t tjs_pinned_folder_len;
 static int tjs_pinned_fd = -1;
+/* Instead of a descriptor (pin_folder_by_identity): the name the system gives
+   the folder by its identity, "/.vol/<dev>/<ino>" on macOS. A name directly
+   inside the folder is then reached as that name plus "/" plus the entry name,
+   which leads to the folder wherever it is moved to, whatever is put at its
+   path. Set last, as tjs_pinned_fd is for a descriptor. */
+static char *tjs_pinned_identity_name;
 static sqlite3_vfs tjs_pinned_vfs;
 static sqlite3_vfs *tjs_pinned_unix;    /* the default VFS before the pin */
 static sqlite3_vfs *tjs_pinned_locking; /* opens the names inside the folder */
@@ -1839,8 +1854,8 @@ static sqlite3_syscall_ptr tjs_real_open_directory;
 /* The entry name of path when path names something directly inside the pinned
    folder, else NULL. */
 static const char *tjs_pinned_child(const char *path) {
-    if (tjs_pinned_fd < 0 || !path || strncmp(path, tjs_pinned_folder, tjs_pinned_folder_len) != 0 ||
-        path[tjs_pinned_folder_len] != '/') {
+    if ((tjs_pinned_fd < 0 && !tjs_pinned_identity_name) || !path ||
+        strncmp(path, tjs_pinned_folder, tjs_pinned_folder_len) != 0 || path[tjs_pinned_folder_len] != '/') {
         return NULL;
     }
     const char *name = path + tjs_pinned_folder_len + 1;
@@ -1874,6 +1889,7 @@ static _Thread_local struct {
    VFS that opens it, and whether it is the export's own file. */
 typedef struct {
     int fd;
+    const char *identity_name; /* reached through this name instead of fd */
     sqlite3_vfs *locking;
     bool export_file;
     bool export_name;
@@ -1894,6 +1910,7 @@ static const char *tjs_pinned_entry(const char *path, TJSPinnedEntry *entry) {
             (name[len] == '\0' || strcmp(name + len, "-journal") == 0 || strcmp(name + len, "-wal") == 0 ||
              strcmp(name + len, "-shm") == 0)) {
             entry->fd = tjs_export_folder.fd;
+            entry->identity_name = NULL;
             entry->locking = tjs_export_folder.locking;
             entry->export_file = name[len] == '\0';
             entry->export_name = true;
@@ -1903,11 +1920,24 @@ static const char *tjs_pinned_entry(const char *path, TJSPinnedEntry *entry) {
     const char *name = tjs_pinned_child(path);
     if (name) {
         entry->fd = tjs_pinned_fd;
+        entry->identity_name = tjs_pinned_identity_name;
         entry->locking = tjs_pinned_locking;
         entry->export_file = false;
         entry->export_name = false;
     }
     return name;
+}
+
+/* The name an entry of a folder held by its identity name is reached by: that
+   name, "/" and the entry name, in buf (PATH_MAX bytes). NULL, with errno set,
+   when it does not fit. */
+static const char *tjs_pinned_identity_path(const TJSPinnedEntry *entry, const char *name, char *buf) {
+    int n = snprintf(buf, PATH_MAX, "%s/%s", entry->identity_name, name);
+    if (n < 0 || n >= PATH_MAX) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    return buf;
 }
 
 /* An export's names are never followed through a link, and its own file is
@@ -1917,6 +1947,11 @@ static const char *tjs_pinned_entry(const char *path, TJSPinnedEntry *entry) {
 static int tjs_pinned_open(const char *path, int flags, int mode) {
     TJSPinnedEntry entry;
     const char *name = tjs_pinned_entry(path, &entry);
+    if (name && entry.identity_name) {
+        char buf[PATH_MAX];
+        const char *target = tjs_pinned_identity_path(&entry, name, buf);
+        return target ? ((int (*)(const char *, int, int)) tjs_real_open)(target, flags, mode) : -1;
+    }
     if (name) {
         if (entry.export_name) {
             flags |= O_NOFOLLOW;
@@ -1936,6 +1971,11 @@ static int tjs_pinned_open(const char *path, int flags, int mode) {
 static int tjs_pinned_access(const char *path, int mode) {
     TJSPinnedEntry entry;
     const char *name = tjs_pinned_entry(path, &entry);
+    if (name && entry.identity_name) {
+        char buf[PATH_MAX];
+        const char *target = tjs_pinned_identity_path(&entry, name, buf);
+        return target ? ((int (*)(const char *, int)) tjs_real_access)(target, mode) : -1;
+    }
     if (name) {
         return faccessat(entry.fd, name, mode, 0);
     }
@@ -1945,6 +1985,11 @@ static int tjs_pinned_access(const char *path, int mode) {
 static int tjs_pinned_stat(const char *path, struct stat *st) {
     TJSPinnedEntry entry;
     const char *name = tjs_pinned_entry(path, &entry);
+    if (name && entry.identity_name) {
+        char buf[PATH_MAX];
+        const char *target = tjs_pinned_identity_path(&entry, name, buf);
+        return target ? ((int (*)(const char *, struct stat *)) tjs_real_stat)(target, st) : -1;
+    }
     if (name) {
         return fstatat(entry.fd, name, st, entry.export_name ? AT_SYMLINK_NOFOLLOW : 0);
     }
@@ -1954,6 +1999,11 @@ static int tjs_pinned_stat(const char *path, struct stat *st) {
 static int tjs_pinned_lstat(const char *path, struct stat *st) {
     TJSPinnedEntry entry;
     const char *name = tjs_pinned_entry(path, &entry);
+    if (name && entry.identity_name) {
+        char buf[PATH_MAX];
+        const char *target = tjs_pinned_identity_path(&entry, name, buf);
+        return target ? ((int (*)(const char *, struct stat *)) tjs_real_lstat)(target, st) : -1;
+    }
     if (name) {
         return fstatat(entry.fd, name, st, AT_SYMLINK_NOFOLLOW);
     }
@@ -1963,16 +2013,24 @@ static int tjs_pinned_lstat(const char *path, struct stat *st) {
 static int tjs_pinned_unlink(const char *path) {
     TJSPinnedEntry entry;
     const char *name = tjs_pinned_entry(path, &entry);
+    if (name && entry.identity_name) {
+        char buf[PATH_MAX];
+        const char *target = tjs_pinned_identity_path(&entry, name, buf);
+        return target ? ((int (*)(const char *)) tjs_real_unlink)(target) : -1;
+    }
     if (name) {
         return unlinkat(entry.fd, name, 0);
     }
     return ((int (*)(const char *)) tjs_real_unlink)(path);
 }
 
-/* SQLite opens the folder of a file it just made or removed to flush it. */
+/* SQLite opens the folder of a file it just made or removed to flush it. A
+   folder held by its identity name is flushed by its path, as SQLite flushes
+   the folder of a database opened at a name inside it: the folder is not
+   opened through its identity name. */
 static int tjs_pinned_open_directory(const char *path, int *fd) {
     TJSPinnedEntry entry;
-    if (tjs_pinned_entry(path, &entry)) {
+    if (tjs_pinned_entry(path, &entry) && !entry.identity_name) {
         *fd = openat(entry.fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         return *fd >= 0 ? SQLITE_OK : SQLITE_CANTOPEN;
     }
@@ -1994,13 +2052,73 @@ static int tjs_pinned_full_pathname(sqlite3_vfs *vfs, const char *name, int n_ou
     return tjs_pinned_unix->xFullPathname(tjs_pinned_unix, name, n_out, out);
 }
 
+#if defined(__APPLE__)
+/* The two kinds of locking a folder held by its identity name takes ("unix-posix"
+   and "unix-none"), found when it is held, and the one its last database open
+   picked (NULL before the first). */
+static sqlite3_vfs *tjs_identity_posix;
+static sqlite3_vfs *tjs_identity_none;
+static sqlite3_vfs *tjs_identity_picked;
+
+/* The VFS that opens target, a name inside a folder held by its identity name
+   (that name plus "/" plus the entry name), and whether it was picked from
+   target itself.
+
+   A database's own open picks it, by the rules the default VFS applies to a
+   database at that name (autolockIoFinderImpl in os_unix.c): no locks on a
+   read-only volume, POSIX locks otherwise. Its volume is APFS or HFS+, the only
+   volumes that name folders by their identity, where those rules give POSIX
+   locks, as F_GETLK answers there; the caller has looked the folder up by that
+   name to hold it. The volume is read by a statfs of target, the call the
+   default VFS makes on the name it opens: never of the folder's identity name
+   alone, which this file does not open or look up. Nothing on the folder's path
+   can steer it: target reaches the held folder by its identity, wherever the
+   folder is and whatever is put at its path, and the choice is between those
+   two kinds alone, each of which locks through the database's own descriptor and
+   names no file. A link at the database's own name would be followed by the
+   statfs, but SQLite opens that name O_NOFOLLOW, so that open fails and its pick
+   is not kept. A journal or log opened after it takes the pick of the
+   database's open, as it may not exist yet; a statfs that fails (a database this
+   open creates) takes that pick too, else POSIX locks. */
+static sqlite3_vfs *tjs_pinned_identity_locking(const char *target, int flags, bool *picked_here) {
+    *picked_here = false;
+    if (flags & SQLITE_OPEN_MAIN_DB) {
+        struct statfs fs;
+        if (statfs(target, &fs) == 0) {
+            *picked_here = true;
+            return (fs.f_flags & MNT_RDONLY) ? tjs_identity_none : tjs_identity_posix;
+        }
+    }
+    return tjs_identity_picked ? tjs_identity_picked : tjs_identity_posix;
+}
+#endif
+
 /* A name inside a held folder is opened by the VFS picked for that folder's
-   volume (tjs_pinned_locking_name). Every other name, a temporary file's NULL
-   included, is opened by the VFS that was the default before, which picks the
-   locking of that file's own volume as it always did. */
+   volume: once, when a folder is pinned by a descriptor
+   (tjs_pinned_locking_name), and at each database's open in a folder held by its
+   identity name (tjs_pinned_identity_locking). Every other name, a temporary
+   file's NULL included, is opened by the VFS that was the default before, which
+   picks the locking of that file's own volume as it always did. */
 static int tjs_pinned_vfs_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *file, int flags, int *out_flags) {
     TJSPinnedEntry entry;
-    sqlite3_vfs *base = tjs_pinned_entry(name, &entry) ? entry.locking : tjs_pinned_unix;
+    const char *leaf = tjs_pinned_entry(name, &entry);
+#if defined(__APPLE__)
+    if (leaf && entry.identity_name) {
+        char buf[PATH_MAX];
+        const char *target = tjs_pinned_identity_path(&entry, leaf, buf);
+        if (!target) {
+            return SQLITE_CANTOPEN;
+        }
+        bool picked_here;
+        sqlite3_vfs *base = tjs_pinned_identity_locking(target, flags, &picked_here);
+        int rc = base->xOpen(base, name, file, flags, out_flags);
+        if (rc == SQLITE_OK && picked_here) {
+            tjs_identity_picked = base;
+        }
+        return rc;
+    }
+#endif
+    sqlite3_vfs *base = leaf ? entry.locking : tjs_pinned_unix;
     return base->xOpen(base, name, file, flags, out_flags);
 }
 
@@ -2142,7 +2260,7 @@ static const char *tjs_sqlite3_pin(const char *path, int fd, bool *pinned) {
         len = 0; /* the root folder: its children are "/" + name */
     }
     if (tjs_pinned_folder) {
-        if (len == tjs_pinned_folder_len && strncmp(path, tjs_pinned_folder, len) == 0) {
+        if (!tjs_pinned_identity_name && len == tjs_pinned_folder_len && strncmp(path, tjs_pinned_folder, len) == 0) {
             *pinned = true;
             return NULL;
         }
@@ -2197,6 +2315,107 @@ static const char *tjs_sqlite3_pin(const char *path, int fd, bool *pinned) {
     }
     *pinned = true;
     return NULL;
+}
+
+#if defined(__APPLE__)
+/* "/.vol/<dev>/<ino>": both numbers in decimal, and nothing else. */
+static bool tjs_identity_name_valid(const char *name) {
+    if (strncmp(name, "/.vol/", 6) != 0) {
+        return false;
+    }
+    const char *p = name + 6;
+    for (int part = 0; part < 2; part++) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        while (*p >= '0' && *p <= '9') {
+            p++;
+        }
+        if (part == 0) {
+            if (*p != '/') {
+                return false;
+            }
+            p++;
+        }
+    }
+    return *p == '\0';
+}
+#endif
+
+/* Holds the folder path names through identity_name, the name the system gives
+   that folder by its identity ("/.vol/<dev>/<ino>", macOS only): a name
+   directly inside path is opened, looked up and removed as identity_name plus
+   "/" plus the entry name, and the VFS that opens databases keeps it as given.
+   The caller has looked the folder up by identity_name (which only APFS and
+   HFS+ answer) and checked it is the folder it means: nothing here opens or
+   looks up identity_name alone, and a name that does not lead to that folder
+   makes every open in it fail. Each database's open picks its locking
+   (tjs_pinned_identity_locking). Returns NULL with *pinned set once the folder
+   is held, or a static message for a refusal. */
+static const char *tjs_sqlite3_pin_identity(const char *path, const char *identity_name, bool *pinned) {
+    *pinned = false;
+#if !defined(__APPLE__)
+    (void) path;
+    (void) identity_name;
+    return "Holding a folder by its identity name is not available on this system";
+#else
+    size_t len = strlen(path);
+    if (len == 0 || path[0] != '/') {
+        return "the folder must be named by an absolute path";
+    }
+    while (len > 1 && path[len - 1] == '/') {
+        len--;
+    }
+    if (len == 1) {
+        len = 0; /* the root folder: its children are "/" + name */
+    }
+    if (!tjs_identity_name_valid(identity_name)) {
+        return "the folder's identity name must be /.vol/<dev>/<ino>";
+    }
+    if (tjs_pinned_folder) {
+        if (tjs_pinned_identity_name && len == tjs_pinned_folder_len && strncmp(path, tjs_pinned_folder, len) == 0 &&
+            strcmp(identity_name, tjs_pinned_identity_name) == 0) {
+            *pinned = true;
+            return NULL;
+        }
+        return "another folder is pinned in this process";
+    }
+    sqlite3_vfs *posix = sqlite3_vfs_find("unix-posix");
+    sqlite3_vfs *none = sqlite3_vfs_find("unix-none");
+    if (!posix || !none) {
+        return "SQLite lacks the unix VFS this folder's volume needs";
+    }
+    const char *refused = tjs_pinned_install();
+    if (refused) {
+        return refused;
+    }
+    char *folder = malloc(len + 1);
+    char *name = strdup(identity_name);
+    if (!folder || !name) {
+        free(folder);
+        free(name);
+        return "out of memory";
+    }
+    memcpy(folder, path, len);
+    folder[len] = '\0';
+    /* The identity name last: the overrides read the folder once it is set. */
+    tjs_pinned_folder = folder;
+    tjs_pinned_folder_len = len;
+    tjs_pinned_locking = posix;
+    tjs_identity_posix = posix;
+    tjs_identity_none = none;
+    tjs_pinned_identity_name = name;
+    if (sqlite3_vfs_register(&tjs_pinned_vfs, 1) != SQLITE_OK) {
+        tjs_pinned_identity_name = NULL;
+        tjs_pinned_folder = NULL;
+        tjs_pinned_folder_len = 0;
+        free(name);
+        free(folder);
+        return "SQLite refused the folder's VFS";
+    }
+    *pinned = true;
+    return NULL;
+#endif
 }
 #endif
 
@@ -2660,6 +2879,36 @@ static JSValue tjs_sqlite3_pin_folder(JSContext *ctx, JSValue this_val, int argc
 #endif
 }
 
+/* pin_folder_by_identity(path, identity_name): every database this process
+   opens at a name directly inside the folder path names, and its journals, is
+   reached through identity_name, the name the system gives that folder by its
+   identity, wherever the folder is moved to and whatever is put at its path
+   after this call; the names stay as given. Once per process: the same pair
+   again is accepted, another refused. macOS only. */
+static JSValue tjs_sqlite3_pin_folder_by_identity(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+#ifdef _WIN32
+    return JS_ThrowPlainError(ctx, "Holding a folder by its identity name is not available on this system");
+#else
+    const char *path = JS_ToCString(ctx, argv[0]);
+    if (!path) {
+        return JS_EXCEPTION;
+    }
+    const char *identity_name = JS_ToCString(ctx, argv[1]);
+    if (!identity_name) {
+        JS_FreeCString(ctx, path);
+        return JS_EXCEPTION;
+    }
+    bool pinned = false;
+    const char *refused = tjs_sqlite3_pin_identity(path, identity_name, &pinned);
+    JS_FreeCString(ctx, path);
+    JS_FreeCString(ctx, identity_name);
+    if (refused) {
+        return JS_ThrowPlainError(ctx, "%s", refused);
+    }
+    return JS_NewBool(ctx, pinned);
+#endif
+}
+
 /* map_folder_flush(folder, flushed_as): SQLite's flush of folder, for a journal
    named inside it, opens flushed_as by name instead (the folder flush map,
    above). The same pair again is counted; folder mapped to another name, or a
@@ -2814,6 +3063,7 @@ static const JSCFunctionListEntry tjs_sqlite3_funcs[] = {
     TJS_CFUNC_DEF("stmt_all", 2, tjs_sqlite3_stmt_all),
     TJS_CFUNC_DEF("stmt_run", 2, tjs_sqlite3_stmt_run),
     TJS_CFUNC_DEF("pin_folder", 2, tjs_sqlite3_pin_folder),
+    TJS_CFUNC_DEF("pin_folder_by_identity", 2, tjs_sqlite3_pin_folder_by_identity),
     TJS_CFUNC_DEF("map_folder_flush", 2, tjs_sqlite3_map_folder_flush),
     TJS_CFUNC_DEF("unmap_folder_flush", 1, tjs_sqlite3_unmap_folder_flush),
     TJS_CFUNC_DEF("main_file_identity", 1, tjs_sqlite3_main_file_identity),
