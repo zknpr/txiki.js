@@ -278,4 +278,25 @@ declare module 'tjs:sqlite'{
      * macOS: AFP and SMB volumes, and volumes without POSIX locks).
      */
     export function pinFolder(path: string, fd: number): boolean;
+
+    /**
+     * SQLite flushes the folder of a journal it has just made (and of one it
+     * deletes under synchronous=EXTRA) by opening the folder by name. After this
+     * call, that flush, for a journal named inside `folder`, opens `flushedAs`
+     * by name instead, read-only; nothing else SQLite does changes. For a
+     * database opened inside a folder named by its identity (/.vol/<dev>/<ino>
+     * on macOS), with `flushedAs` the folder's path. Map before opening the
+     * database. Each map is counted: the same pair again adds one, and the folder
+     * is flushed by its own name again once every map of it is undone. `folder`
+     * already mapped to another name, or a full map (16 folders), throws. Not
+     * available on Windows.
+     */
+    export function mapFolderFlush(folder: string, flushedAs: string): void;
+
+    /**
+     * Undoes one `mapFolderFlush(folder, ...)`; with the last one the folder is
+     * flushed by its own name again. Returns whether the folder was mapped. Not
+     * available on Windows.
+     */
+    export function unmapFolderFlush(folder: string): boolean;
 }

@@ -10,6 +10,7 @@
     "test-sqlite-path-pragmas.js",
     "test-sqlite-pin-folder.js",
     "test-sqlite-main-file-identity.js",
+    "test-sqlite-folder-flush.js",
     "test-dispose-database.js",
     "test-dispose-statement.js",
     "test-native-error-class.js",

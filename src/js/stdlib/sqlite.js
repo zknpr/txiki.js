@@ -558,4 +558,41 @@ function pinFolder(path, fd) {
     return sqlite3.pin_folder(path, fd);
 }
 
-export { AsyncDatabase, Database, pinFolder };
+const absoluteFolder = path => typeof path === 'string' && path.startsWith('/') && !path.includes('\0');
+
+/**
+ * SQLite flushes the folder of a journal it has just made (and of one it
+ * deletes under synchronous=EXTRA) by opening the folder by name: the journal's
+ * name up to its last "/". After this call, that flush, for a journal named
+ * inside `folder`, opens `flushedAs` by name instead, read-only, as it would
+ * for a database opened at a name inside `flushedAs`; nothing else SQLite does
+ * changes. For a database opened at a name inside a folder named by its
+ * identity (/.vol/<dev>/<ino> on macOS), with `flushedAs` the folder's path.
+ * Map before opening the database. Each map is counted, so two users of one
+ * folder can each map it and undo their own: the same pair again adds one, and
+ * the folder is flushed by its own name again once every map of it is undone.
+ * `folder` already mapped to another name, or a full map (16 folders), throws.
+ * Not available on Windows.
+ */
+function mapFolderFlush(folder, flushedAs) {
+    if (!absoluteFolder(folder) || !absoluteFolder(flushedAs)) {
+        throw new TypeError('A folder and the name it is flushed as must be absolute paths without NUL characters');
+    }
+
+    sqlite3.map_folder_flush(folder, flushedAs);
+}
+
+/**
+ * Undoes one `mapFolderFlush(folder, ...)`; with the last one, the folder is
+ * flushed by its own name again. Returns whether it was mapped. Not available
+ * on Windows.
+ */
+function unmapFolderFlush(folder) {
+    if (!absoluteFolder(folder)) {
+        throw new TypeError('A folder must be an absolute path without NUL characters');
+    }
+
+    return sqlite3.unmap_folder_flush(folder);
+}
+
+export { AsyncDatabase, Database, mapFolderFlush, pinFolder, unmapFolderFlush };

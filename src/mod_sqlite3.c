@@ -2060,8 +2060,15 @@ static const char *tjs_sqlite3_pin(const char *path, int fd, bool *pinned) {
         r = sqlite3_vfs_register(&tjs_pinned_vfs, 1);
     }
     if (r != SQLITE_OK) {
-        /* Back to the system calls as they were, the folder unpinned. */
-        unix_vfs->xSetSystemCall(unix_vfs, 0, 0);
+        /* Back to the system calls as they were, the folder unpinned: each one
+           this replaced, by name, so another override (the folder flush map)
+           stays in place. */
+        unix_vfs->xSetSystemCall(unix_vfs, "open", tjs_real_open);
+        unix_vfs->xSetSystemCall(unix_vfs, "access", tjs_real_access);
+        unix_vfs->xSetSystemCall(unix_vfs, "stat", tjs_real_stat);
+        unix_vfs->xSetSystemCall(unix_vfs, "lstat", tjs_real_lstat);
+        unix_vfs->xSetSystemCall(unix_vfs, "unlink", tjs_real_unlink);
+        unix_vfs->xSetSystemCall(unix_vfs, "openDirectory", tjs_real_open_directory);
         tjs_pinned_fd = -1;
         tjs_pinned_folder = NULL;
         tjs_pinned_folder_len = 0;
@@ -2071,6 +2078,218 @@ static const char *tjs_sqlite3_pin(const char *path, int fd, bool *pinned) {
     }
     *pinned = true;
     return NULL;
+}
+#endif
+
+#ifndef _WIN32
+#include <pthread.h>
+
+/*
+ * The folder flush map.
+ *
+ * SQLite flushes the folder of a journal it has just made (a rollback journal,
+ * a super-journal or a WAL: os_unix.c unixOpen's UNIXFILE_DIRSYNC, at that
+ * journal's first sync), and of one it deletes under synchronous=EXTRA
+ * (unixDelete), by opening the folder BY NAME, read-only, through the
+ * "openDirectory" system call: the journal's name up to its last "/". A
+ * database opened at a name inside a folder named by its identity
+ * (/.vol/<dev>/<ino> on macOS) has its journals named inside that name, so the
+ * folder is opened through it. map_folder_flush(folder, flushed_as) has that
+ * flush open flushed_as instead, by name and read-only, as SQLite does for a
+ * database opened at a name inside flushed_as. Nothing else SQLite does
+ * changes: the journals are made, read, written and deleted at their own
+ * names, and a folder not in the map is flushed as SQLite flushes it.
+ *
+ * Each map of a folder is counted, so two users of one folder (a database and
+ * an export beside it) can each map it and undo their own: the same pair again
+ * adds one, unmap_folder_flush takes one, and the folder leaves the map when
+ * none is left. The folder mapped to another name is refused.
+ *
+ * The map is a small process-wide table (TJS_FLUSH_MAP_SIZE folders) the
+ * override reads under a lock, from whichever thread SQLite flushes on. The
+ * override goes in at the first map_folder_flush, once whichever threads make
+ * that call, in front of the "openDirectory" call in place then (SQLite's own,
+ * or the pinned folder's), and stays; with the table empty it hands every
+ * flush on unchanged. It reads the call it hands on to under the table's lock.
+ * SQLite itself reads its system calls with no lock, so a flush on another
+ * thread during that first call runs the call from before it or this one: as
+ * for pin_folder, make the first call before another thread runs a statement.
+ */
+#define TJS_FLUSH_MAP_SIZE 16
+
+static struct {
+    char *folder;       /* "" for the root folder */
+    char *flushed_as;   /* "" for the root folder */
+    unsigned long maps; /* map_folder_flush calls not yet undone */
+} tjs_flush_map[TJS_FLUSH_MAP_SIZE];
+static pthread_mutex_t tjs_flush_map_lock = PTHREAD_MUTEX_INITIALIZER;
+static sqlite3_syscall_ptr tjs_flush_next_open_directory;
+
+/* SQLite hands openDirectory the journal's name, not the folder's. */
+static int tjs_flush_open_directory(const char *path, int *fd) {
+    const char *slash = strrchr(path, '/');
+    size_t len = slash ? (size_t) (slash - path) : 0;
+    bool mapped = false;
+    char *rewritten = NULL;
+    pthread_mutex_lock(&tjs_flush_map_lock);
+    int (*next)(const char *, int *) = (int (*)(const char *, int *)) tjs_flush_next_open_directory;
+    for (int i = 0; slash && i < TJS_FLUSH_MAP_SIZE; i++) {
+        const char *folder = tjs_flush_map[i].folder;
+        if (folder && strlen(folder) == len && strncmp(folder, path, len) == 0) {
+            mapped = true;
+            size_t as_len = strlen(tjs_flush_map[i].flushed_as);
+            rewritten = malloc(as_len + strlen(slash) + 1);
+            if (rewritten) {
+                memcpy(rewritten, tjs_flush_map[i].flushed_as, as_len);
+                strcpy(rewritten + as_len, slash);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&tjs_flush_map_lock);
+    if (!mapped) {
+        return next(path, fd);
+    }
+    if (!rewritten) {
+        /* Never through the folder's own name once it is mapped: no flush, which
+           SQLite takes as a folder it cannot open (it goes on without one). */
+        *fd = -1;
+        return SQLITE_CANTOPEN;
+    }
+    int rc = next(rewritten, fd);
+    free(rewritten);
+    return rc;
+}
+
+/* An absolute folder name without its trailing slashes ("" for the root
+   folder), allocated; NULL when out of memory. */
+static char *tjs_flush_folder_name(const char *path) {
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        len--;
+    }
+    if (len == 1) {
+        len = 0;
+    }
+    char *name = malloc(len + 1);
+    if (name) {
+        memcpy(name, path, len);
+        name[len] = '\0';
+    }
+    return name;
+}
+
+/* The call the override hands on to, set under the table's lock: the override
+   reads it there, on whichever thread SQLite flushes. */
+static void tjs_flush_set_next(sqlite3_syscall_ptr next) {
+    pthread_mutex_lock(&tjs_flush_map_lock);
+    tjs_flush_next_open_directory = next;
+    pthread_mutex_unlock(&tjs_flush_map_lock);
+}
+
+/* Puts the override in, once: two first calls at the same time (two workers)
+   must not each put it in front of the other's. */
+static const char *tjs_flush_install(void) {
+    static pthread_mutex_t install_lock = PTHREAD_MUTEX_INITIALIZER;
+    static bool installed;
+    const char *refused = NULL;
+    pthread_mutex_lock(&install_lock);
+    if (!installed) {
+        sqlite3_vfs *unix_vfs = sqlite3_initialize() == SQLITE_OK ? sqlite3_vfs_find("unix") : NULL;
+        sqlite3_syscall_ptr next = NULL;
+        if (!unix_vfs || unix_vfs->iVersion < 3 || !unix_vfs->xSetSystemCall || !unix_vfs->xGetSystemCall) {
+            refused = "SQLite has no unix VFS whose system calls can be replaced";
+        } else if (!(next = unix_vfs->xGetSystemCall(unix_vfs, "openDirectory"))) {
+            refused = "SQLite's unix VFS has no openDirectory system call";
+        } else {
+            tjs_flush_set_next(next);
+            if (unix_vfs->xSetSystemCall(unix_vfs, "openDirectory", (sqlite3_syscall_ptr) tjs_flush_open_directory) ==
+                SQLITE_OK) {
+                installed = true;
+            } else {
+                tjs_flush_set_next(NULL);
+                refused = "SQLite refused the folder flush's system call";
+            }
+        }
+    }
+    pthread_mutex_unlock(&install_lock);
+    return refused;
+}
+
+static const char *tjs_flush_map_add(const char *folder_path, const char *flushed_as_path) {
+    if (folder_path[0] != '/' || flushed_as_path[0] != '/') {
+        return "a folder and the name it is flushed as must be absolute paths";
+    }
+    const char *refused = tjs_flush_install();
+    if (refused) {
+        return refused;
+    }
+    char *folder = tjs_flush_folder_name(folder_path);
+    char *flushed_as = tjs_flush_folder_name(flushed_as_path);
+    if (!folder || !flushed_as) {
+        free(folder);
+        free(flushed_as);
+        return "out of memory";
+    }
+    refused = NULL;
+    int free_slot = -1;
+    bool known = false;
+    pthread_mutex_lock(&tjs_flush_map_lock);
+    for (int i = 0; i < TJS_FLUSH_MAP_SIZE && !known; i++) {
+        if (!tjs_flush_map[i].folder) {
+            if (free_slot < 0) {
+                free_slot = i;
+            }
+        } else if (strcmp(tjs_flush_map[i].folder, folder) == 0) {
+            known = true;
+            if (strcmp(tjs_flush_map[i].flushed_as, flushed_as) != 0) {
+                refused = "the folder is already flushed as another folder";
+            } else {
+                tjs_flush_map[i].maps++;
+            }
+        }
+    }
+    if (!known) {
+        if (free_slot < 0) {
+            refused = "the folder flush map is full";
+        } else {
+            tjs_flush_map[free_slot].folder = folder;
+            tjs_flush_map[free_slot].flushed_as = flushed_as;
+            tjs_flush_map[free_slot].maps = 1;
+            folder = NULL;
+            flushed_as = NULL;
+        }
+    }
+    pthread_mutex_unlock(&tjs_flush_map_lock);
+    free(folder);
+    free(flushed_as);
+    return refused;
+}
+
+/* Undoes one map of the folder; the folder leaves the map with its last one.
+   False when out of memory; *removed says whether the folder was mapped. */
+static bool tjs_flush_map_remove(const char *folder_path, bool *removed) {
+    char *folder = tjs_flush_folder_name(folder_path);
+    if (!folder) {
+        return false;
+    }
+    *removed = false;
+    pthread_mutex_lock(&tjs_flush_map_lock);
+    for (int i = 0; i < TJS_FLUSH_MAP_SIZE; i++) {
+        if (tjs_flush_map[i].folder && strcmp(tjs_flush_map[i].folder, folder) == 0) {
+            if (--tjs_flush_map[i].maps == 0) {
+                free(tjs_flush_map[i].folder);
+                free(tjs_flush_map[i].flushed_as);
+                tjs_flush_map[i].folder = NULL;
+                tjs_flush_map[i].flushed_as = NULL;
+            }
+            *removed = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&tjs_flush_map_lock);
+    free(folder);
+    return true;
 }
 #endif
 
@@ -2101,6 +2320,54 @@ static JSValue tjs_sqlite3_pin_folder(JSContext *ctx, JSValue this_val, int argc
         return JS_ThrowPlainError(ctx, "%s", refused);
     }
     return JS_NewBool(ctx, pinned);
+#endif
+}
+
+/* map_folder_flush(folder, flushed_as): SQLite's flush of folder, for a journal
+   named inside it, opens flushed_as by name instead (the folder flush map,
+   above). The same pair again is counted; folder mapped to another name, or a
+   full map, is refused. Unix only. */
+static JSValue tjs_sqlite3_map_folder_flush(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+#ifdef _WIN32
+    return JS_ThrowPlainError(ctx, "Mapping a folder's flush is not available on this system");
+#else
+    const char *folder = JS_ToCString(ctx, argv[0]);
+    if (!folder) {
+        return JS_EXCEPTION;
+    }
+    const char *flushed_as = JS_ToCString(ctx, argv[1]);
+    if (!flushed_as) {
+        JS_FreeCString(ctx, folder);
+        return JS_EXCEPTION;
+    }
+    const char *refused = tjs_flush_map_add(folder, flushed_as);
+    JS_FreeCString(ctx, folder);
+    JS_FreeCString(ctx, flushed_as);
+    if (refused) {
+        return JS_ThrowPlainError(ctx, "%s", refused);
+    }
+    return JS_UNDEFINED;
+#endif
+}
+
+/* unmap_folder_flush(folder): undoes one map_folder_flush of folder; with its
+   last one, folder's flush is SQLite's own again. Returns whether it was
+   mapped. Unix only. */
+static JSValue tjs_sqlite3_unmap_folder_flush(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+#ifdef _WIN32
+    return JS_ThrowPlainError(ctx, "Mapping a folder's flush is not available on this system");
+#else
+    const char *folder = JS_ToCString(ctx, argv[0]);
+    if (!folder) {
+        return JS_EXCEPTION;
+    }
+    bool removed = false;
+    bool done = tjs_flush_map_remove(folder, &removed);
+    JS_FreeCString(ctx, folder);
+    if (!done) {
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    return JS_NewBool(ctx, removed);
 #endif
 }
 
@@ -2209,6 +2476,8 @@ static const JSCFunctionListEntry tjs_sqlite3_funcs[] = {
     TJS_CFUNC_DEF("stmt_all", 2, tjs_sqlite3_stmt_all),
     TJS_CFUNC_DEF("stmt_run", 2, tjs_sqlite3_stmt_run),
     TJS_CFUNC_DEF("pin_folder", 2, tjs_sqlite3_pin_folder),
+    TJS_CFUNC_DEF("map_folder_flush", 2, tjs_sqlite3_map_folder_flush),
+    TJS_CFUNC_DEF("unmap_folder_flush", 1, tjs_sqlite3_unmap_folder_flush),
     TJS_CFUNC_DEF("main_file_identity", 1, tjs_sqlite3_main_file_identity),
     TJS_CONST(SQLITE_OPEN_CREATE),
     TJS_CONST(SQLITE_OPEN_READONLY),

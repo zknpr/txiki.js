@@ -99,6 +99,8 @@ jobs:
           ./build/tjs run tests/test-sqlite-path-pragmas.js
           ./build/tjs run tests/test-sqlite-pin-folder.js
           ./build/tjs run tests/test-sqlite-main-file-identity.js
+          cmake --build build --target sqlite-test
+          ./build/tjs run tests/test-sqlite-folder-flush.js
           ./build/tjs run tests/test-sqlite-text-nul.js
           ./build/tjs run tests/test-sqlite-row-conversion.js
           ./build/tjs run tests/test-sqlite-statement-reuse.js
@@ -156,7 +158,7 @@ jobs:
       - name: Verify SQLite and V8 contracts
         timeout-minutes: 2
         run: |
-          $runtimeTests = @('test-sqlite-interrupt.js', 'test-sqlite-primary-async.js', 'test-sqlite-attach-authority.js', 'test-sqlite-path-pragmas.js', 'test-sqlite-main-file-identity.js', 'test-sqlite-text-nul.js', 'test-sqlite-row-conversion.js', 'test-sqlite-statement-reuse.js', 'test-sqlite-error-message.js', 'test-dispose-database.js', 'test-dispose-statement.js', 'test-v8.js')
+          $runtimeTests = @('test-sqlite-interrupt.js', 'test-sqlite-primary-async.js', 'test-sqlite-attach-authority.js', 'test-sqlite-path-pragmas.js', 'test-sqlite-main-file-identity.js', 'test-sqlite-folder-flush.js', 'test-sqlite-text-nul.js', 'test-sqlite-row-conversion.js', 'test-sqlite-statement-reuse.js', 'test-sqlite-error-message.js', 'test-dispose-database.js', 'test-dispose-statement.js', 'test-v8.js')
           foreach ($runtimeTest in $runtimeTests) {
             & ./build/Release/tjs.exe run "tests/$runtimeTest"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
