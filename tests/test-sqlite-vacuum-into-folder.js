@@ -29,7 +29,7 @@ if (navigator.userAgentData.platform === 'Windows') {
 // with no link followed on the folder's path and checked against the identity the
 // caller names, and makes the export's own file exclusively, never through a link.
 // The controls are vacuumInto by path, which follows a link at its target and on
-// its folder's path, and writes into an empty file someone else put at the name.
+// its folder's path, and writes into an empty file already at the name.
 // The database is opened before anything is pinned or installed, as an app's is.
 // The folder flush recorder (tests/fixtures/sqlite-test-ext.c) sits under SQLite's
 // flush, put in place first, so it is handed every folder flushed by name.
@@ -104,7 +104,7 @@ const expected = `301:A-ROW`;
 const destId = await identityOf(dest);
 
 // Controls, by path: a link at the target is followed, and so is a link on the
-// folder's path; an empty file someone else put at the name is written into.
+// folder's path; an empty file already at the name is written into.
 await tjs.symlink(path.join(other, 'elsewhere'), path.join(dest, 'link'));
 db.vacuumInto(path.join(dest, 'link'));
 assert.eq(rowsOf(path.join(other, 'elsewhere')), expected, 'control: by path, the export is written where the link points');
