@@ -18,6 +18,29 @@ function checkVacuumTarget(path) {
     }
 }
 
+// The folder, its identity and the entry name vacuumIntoFolder takes; the
+// identity as BigInts, spelled as mainFileIdentity spells a file's.
+function checkExportFolder(folder, identity, name) {
+    if (typeof folder !== 'string' || !folder.startsWith('/') || folder.includes('\0')) {
+        throw new TypeError('An export folder must be an absolute path without NUL characters');
+    }
+
+    if (typeof name !== 'string' || name.length === 0 || name.includes('/') || name.includes('\0') ||
+        name === '.' || name === '..') {
+        throw new TypeError('An export must be named by one entry of its folder');
+    }
+
+    // A BigInt, a safe integer or a decimal string (a 64-bit identity in JSON).
+    const whole = value => typeof value === 'bigint' || Number.isSafeInteger(value) ||
+        (typeof value === 'string' && /^-?[0-9]{1,20}$/.test(value));
+
+    if (identity === null || typeof identity !== 'object' || !whole(identity.dev) || !whole(identity.ino)) {
+        throw new TypeError('An export folder needs its identity, { dev, ino }');
+    }
+
+    return { dev: BigInt.asIntN(64, BigInt(identity.dev)), ino: BigInt.asUintN(64, BigInt(identity.ino)) };
+}
+
 class Database {
     #handle;
     #syncDepth = 0;
@@ -250,6 +273,33 @@ class Database {
             }
 
             sqlite3.vacuum_into(this.#handle, path);
+        });
+    }
+
+    /**
+     * VACUUM INTO a new file `name` made directly inside `folder`, reached
+     * through one descriptor on the folder: the folder is opened with no link
+     * followed anywhere on its path (macOS O_NOFOLLOW_ANY, Linux openat2's
+     * RESOLVE_NO_SYMLINKS) and must be the folder `identity` names (`{ dev,
+     * ino }`, as `mainFileIdentity` spells a file's). The file, made
+     * exclusively (O_CREAT|O_EXCL|O_NOFOLLOW), and the journals SQLite keeps
+     * for it are made, looked up and removed through that descriptor, whatever
+     * is renamed or linked along the folder's path meanwhile. Returns the size
+     * of the file written. A refusal made before anything was created in the
+     * folder (no such open on this system, a folder that is not the one named,
+     * a volume that locks a file by its path, a name that is not one entry)
+     * throws an Error whose `code` is 'ERR_EXPORT_FOLDER_REFUSED'. Not
+     * available on Windows.
+     */
+    vacuumIntoFolder(folder, identity, name) {
+        const { dev, ino } = checkExportFolder(folder, identity, name);
+
+        return this.#runSync(() => {
+            if (!this.#handle) {
+                throw new Error('Invalid DB');
+            }
+
+            return sqlite3.vacuum_into_folder(this.#handle, folder, dev, ino, name);
         });
     }
 }

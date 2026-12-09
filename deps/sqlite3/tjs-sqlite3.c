@@ -26,3 +26,15 @@ int tjs_sqlite3_main_file_descriptor(sqlite3 *db) {
     return -1;
 #endif
 }
+
+sqlite3_vfs *tjs_sqlite3_set_connection_vfs(sqlite3 *db, sqlite3_vfs *vfs);
+
+/* Sets the VFS the connection opens a new file with (an ATTACH, so VACUUM
+   INTO's target among them, and a temporary file) and returns the one it had.
+   The files it has open keep theirs. The caller has the connection to itself
+   from this call to the one that puts the previous VFS back. */
+sqlite3_vfs *tjs_sqlite3_set_connection_vfs(sqlite3 *db, sqlite3_vfs *vfs) {
+    sqlite3_vfs *previous = db->pVfs;
+    db->pVfs = vfs;
+    return previous;
+}

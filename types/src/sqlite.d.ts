@@ -209,6 +209,28 @@ declare module 'tjs:sqlite'{
          */
         vacuumInto(path: string): void;
 
+        /**
+         * `VACUUM main INTO` a new file `name` made directly inside `folder`,
+         * reached through one descriptor on the folder. The folder is opened
+         * with no link followed anywhere on its path (macOS `O_NOFOLLOW_ANY`,
+         * Linux `openat2` with `RESOLVE_NO_SYMLINKS`) and must be the folder
+         * `identity` names. The file, made exclusively
+         * (`O_CREAT|O_EXCL|O_NOFOLLOW`), and the journals SQLite keeps for it
+         * are made, looked up and removed through that descriptor, whatever is
+         * renamed or linked along the folder's path meanwhile.
+         *
+         * A refusal made before anything was created in the folder throws an
+         * Error whose `code` is `'ERR_EXPORT_FOLDER_REFUSED'`. Not available
+         * on Windows.
+         *
+         * @param folder Absolute path of the folder.
+         * @param identity The folder's device and inode, as `mainFileIdentity`
+         *   spells a file's (BigInts, safe integers or decimal strings).
+         * @param name One entry name: no `/`, not `.` or `..`.
+         * @returns The size of the file written, in bytes.
+         */
+        vacuumIntoFolder(folder: string, identity: { dev: bigint | number | string, ino: bigint | number | string }, name: string): number;
+
     }
     export interface Database extends Disposable {}
 
