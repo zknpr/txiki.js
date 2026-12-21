@@ -15,8 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Toolchain experiment: Xcode 26.6 (Apple clang 21) instead of the
+          # macos-15 image's default Xcode 16.4 (AppleClang 17). The deployment
+          # target stays at the shipped binaries' macOS 15.0.
           - target: aarch64-macos
-            runner: macos-15
+            runner: macos-26
           - target: x86_64-macos
             runner: macos-15-intel
           # The Linux binaries are compiled and linked inside manylinux_2_28
@@ -68,6 +71,7 @@ jobs:
           # NEEDED entry for it stops the binary from starting on systems
           # without that package, so only libraries that resolve a symbol stay.
           LDFLAGS: ${{ runner.os == 'Linux' && '-Wl,--as-needed' || '' }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '15.0' || '' }}
           BUILD_WITH_STRIP: "ON"
           BUILD_WITH_GC_SECTIONS: "ON"
           BUILD_WITH_WASM: "OFF"
