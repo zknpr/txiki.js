@@ -51,4 +51,30 @@ if (CMAKE_BUILD_TYPE MATCHES Debug)
     )
 endif()
 
+if(BUILD_WITH_SQLITE_PGO)
+    if(NOT CMAKE_C_COMPILER_ID STREQUAL "AppleClang" OR NOT TJS_ZIG_TARGET MATCHES "^aarch64-macos")
+        message(FATAL_ERROR "BUILD_WITH_SQLITE_PGO: the profile is recorded for aarch64-macos with Apple clang")
+    endif()
+    # Kept as text, and made binary by the llvm-profdata of the compiler that
+    # reads it: the binary format changes between compiler versions.
+    set(TJS_SQLITE_PROFILE "${CMAKE_CURRENT_BINARY_DIR}/tjs-sqlite3.profdata")
+    add_custom_command(
+        OUTPUT "${TJS_SQLITE_PROFILE}"
+        COMMAND xcrun llvm-profdata merge -o "${TJS_SQLITE_PROFILE}" "${CMAKE_CURRENT_SOURCE_DIR}/tjs-sqlite3.proftext"
+        DEPENDS tjs-sqlite3.proftext
+        VERBATIM
+    )
+    target_sources(sqlite3 PRIVATE "${TJS_SQLITE_PROFILE}")
+    set_source_files_properties(tjs-sqlite3.c PROPERTIES OBJECT_DEPENDS "${TJS_SQLITE_PROFILE}")
+    # clang only warns when it ignores counts: of a function whose shape has
+    # changed since the recording, or of the whole file when it reads the profile
+    # by another version's rules. Errors, so that a SQLite or compiler update
+    # records it again.
+    target_compile_options(sqlite3 PRIVATE
+        "-fprofile-instr-use=${TJS_SQLITE_PROFILE}"
+        -Werror=profile-instr-out-of-date
+        -Werror=profile-instr-unprofiled
+    )
+endif()
+
 target_include_directories(sqlite3 PUBLIC .)

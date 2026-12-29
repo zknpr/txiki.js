@@ -75,6 +75,8 @@ jobs:
           BUILD_WITH_LWS: "OFF"
           BUILD_WITH_ADA: "OFF"
           BUILD_WITH_WEBCRYPTO: "OFF"
+          # The profile is recorded with Apple clang on this target alone.
+          BUILD_WITH_SQLITE_PGO: ${{ matrix.target == 'aarch64-macos' && 'ON' || 'OFF' }}
       - name: Check the glibc floor and shared libraries
         if: runner.os == 'Linux'
         run: |
