@@ -41,7 +41,8 @@
     "test-worker-file-url.js",
     "test-worker-gc-unreachable.js",
     "test-worker-self-stop-exit.js",
-    "test-worker-terminate-busy.js"
+    "test-worker-terminate-busy.js",
+    "test-preload-workers.js"
   ],
   "webcrypto": [
     "test-webcrypto-*.js",
@@ -72,6 +73,8 @@
     "test-import-http*.js",
     "test-teardown-live-tls.js",
     "test-dispose-http-server.js",
-    "test-dispose-tls.js"
+    "test-dispose-tls.js",
+    "test-preload-commands.js",
+    "test-worker-cookie-jar-runtime-home.js"
   ]
 }
